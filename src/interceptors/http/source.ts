@@ -797,6 +797,34 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
       error: Error | null,
       callback: (error: Error | null) => void
     ) {
+      /**
+       * @note `net.Socket` is constructed with `emitClose: false`, so Node's
+       * stream destroy machinery does not emit `'close'` automatically; the
+       * stock `net.Socket._destroy` only emits it via `_handle.close()`.
+       * Since this override replaces `_destroy`, emit `'close'` here so the
+       * mocked socket completes its lifecycle (otherwise consumers waiting
+       * on `'close'`, like `http.ClientRequest`, hang).
+       */
+      const emitClose = () => this.emit('close', error != null)
+
+      /**
+       * @note Emit "close" within the request context the socket was
+       * created in, as the "close" of a real socket is. A client keeping
+       * this socket in its pool (e.g. Undici) may reconnect from its
+       * "close" listener for a request dispatched in the meantime; that
+       * connection then captures this context and the request stays
+       * attributed to its initiator (e.g. `fetch`) instead of being
+       * left to nobody. Node.js 24+ scopes callbacks to the context
+       * current when they were scheduled, which is not that context.
+       */
+      const emitCloseInContext = () => {
+        if (connectionRequestContext) {
+          requestContext.run(connectionRequestContext, emitClose)
+        } else {
+          emitClose()
+        }
+      }
+
       if (error) {
         /**
          * Emit the error event as a microtask instead of relying on the default
@@ -807,21 +835,26 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
          * nextTick, the test's `await` would resolve before the error event fires.
          * Using `queueMicrotask` ensures the error event is emitted within the current
          * microtask phase, before other queued microtasks.
+         *
+         * @note Emit "close" right after the error, in the same microtask, as
+         * `net.Socket` does (`emitErrorCloseNT`). A client reads a "close" that
+         * comes without an error as the end of the response: Undici completes
+         * the response of a request it has aborted and throws
+         * (`assert(!this.aborted)`). A "close" in the next tick came before the
+         * error whenever the socket was destroyed outside of a microtask (e.g. a
+         * fetch aborted from a timer), as Node.js runs the next tick queue
+         * before the microtask queue.
+         * @see https://github.com/mswjs/interceptors/issues/893
          */
-        queueMicrotask(() => this.emit('error', error))
+        queueMicrotask(() => {
+          this.emit('error', error)
+          emitCloseInContext()
+        })
+        callback(null)
+        return
       }
 
       callback(null)
-
-      /**
-       * @note `net.Socket` is constructed with `emitClose: false`, so Node's
-       * stream destroy machinery does not emit `'close'` automatically; the
-       * stock `net.Socket._destroy` only emits it via `_handle.close()`.
-       * Since this override replaces `_destroy`, emit `'close'` here so the
-       * mocked socket completes its lifecycle (otherwise consumers waiting
-       * on `'close'`, like `http.ClientRequest`, hang).
-       */
-      const emitClose = () => this.emit('close', error != null)
 
       /**
        * @note A disposed source destroys its idle sockets. The client
@@ -839,23 +872,7 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
         return
       }
 
-      /**
-       * @note Emit "close" within the request context the socket was
-       * created in, as the "close" of a real socket is. A client keeping
-       * this socket in its pool (e.g. Undici) may reconnect from its
-       * "close" listener for a request dispatched in the meantime; that
-       * connection then captures this context and the request stays
-       * attributed to its initiator (e.g. `fetch`) instead of being
-       * left to nobody. Node.js 24+ scopes callbacks to the context
-       * current when they were scheduled, which is not that context.
-       */
-      process.nextTick(() => {
-        if (connectionRequestContext) {
-          requestContext.run(connectionRequestContext, emitClose)
-        } else {
-          emitClose()
-        }
-      })
+      process.nextTick(emitCloseInContext)
     }
 
     if (response.body) {
